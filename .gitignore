@@ -223,6 +223,7 @@ build/
 build-new/
 build-plain/
 build-deb/
+build-fresh/
 build-win/
 build-win64/
 

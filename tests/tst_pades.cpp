@@ -300,6 +300,35 @@ int main(int argc, char **argv)
         }
     }
 
+    // ---- 2e) compressed cross-reference stream + object streams (Word PDF) ----
+    std::printf("== 2e) xref stream / ObjStm PDF: stamp on the last page ==\n");
+    {
+        const std::vector<unsigned char> streamPdf = readFile(dataDir + "/esempio.pdf");
+        CHECK(streamPdf.size() > 1000, "esempio.pdf loaded");
+        PadesConfig scfg = cfg;
+        scfg.pdfBytes = streamPdf;
+        scfg.visible = true;
+        scfg.onPage = 9; // last page of the 10-page fixture
+        scfg.boxX1 = 40;
+        scfg.boxY1 = 40;
+        scfg.boxX2 = 260;
+        scfg.boxY2 = 100;
+        PadesResult spr = Pades::sign(scfg, signer);
+        CHECK(spr.ok, "sign last page of an xref-stream PDF (err: " + spr.error + ")");
+        if (spr.ok) {
+            CHECK(writeFile("/tmp/fdo_test_xrefstream.pdf", spr.pdfBytes),
+                  "wrote /tmp/fdo_test_xrefstream.pdf");
+            P7MResult svr = Pades::verify(spr.pdfBytes, anchors);
+            CHECK(svr.ok, "verify xref-stream signature (err: " + svr.error + ")");
+            PadesConfig over = scfg;
+            over.onPage = 20;
+            PadesResult opr = Pades::sign(over, signer);
+            CHECK(!opr.ok &&
+                  opr.error.find("pagina non valida") != std::string::npos,
+                  "page 20 rejected in a 10-page PDF (err: " + opr.error + ")");
+        }
+    }
+
     // ---- 3) tampered content must fail ----
     std::printf("== 3) tampered content must fail ==\n");
     std::vector<unsigned char> tampered = pr.pdfBytes;

@@ -34,6 +34,7 @@ RUN dnf install -y --setopt=install_weak_deps=False \
         rpm-build \
         openssl \
         openssl-devel \
+        zlib-devel \
         qt6-qtbase-devel \
         poppler-qt6-devel \
         libxml2-devel \
@@ -74,6 +75,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         cmake \
         ninja-build \
         openssl \
+        zlib1g-dev \
         qt6-base-dev \
         libqt6sql6-sqlite \
         libpoppler-qt6-dev \
@@ -145,6 +147,7 @@ RUN dnf install -y --setopt=install_weak_deps=False \
         mingw64-poppler-qt6 \
         mingw64-openssl \
         mingw64-libxml2 \
+        mingw64-zlib \
     && dnf clean all
 
 FROM win-base AS win-build

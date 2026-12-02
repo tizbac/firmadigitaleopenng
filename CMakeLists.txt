@@ -10,6 +10,7 @@ set(CMAKE_AUTORCC ON)
 find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Network Sql)
 find_package(LibXml2 REQUIRED)
 find_package(OpenSSL REQUIRED)
+find_package(ZLIB REQUIRED)
 
 add_library(fdo_core STATIC
     src/base64.cpp
@@ -24,7 +25,7 @@ add_library(fdo_core STATIC
     src/x509util.cpp
 )
 target_include_directories(fdo_core PUBLIC src)
-target_link_libraries(fdo_core PUBLIC LibXml2::LibXml2 OpenSSL::Crypto)
+target_link_libraries(fdo_core PUBLIC LibXml2::LibXml2 OpenSSL::Crypto ZLIB::ZLIB)
 if (NOT APPLE)
     target_link_libraries(fdo_core PUBLIC ${CMAKE_DL_LIBS})
 endif()
