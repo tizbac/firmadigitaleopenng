@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cctype>
 #include <fstream>
+#include <filesystem>
 
 #include <openssl/x509.h>
 
@@ -137,6 +138,61 @@ void tracePkcs11(const char *fmt, ...)
     va_end(ap);
     std::fputc('\n', f);
     std::fclose(f);
+}
+
+// Human hint for the most common causes of a Bit4id C_Initialize failure: the
+// module reads libbit4xpki.so.conf (and the card-profile licences in
+// libbit4xpki.so.rc/) from its OWN directory at C_Initialize time, and it
+// dlopens libpcsclite to talk to the reader. A missing bundle, a file the
+// process cannot read (permissions/SELinux) or a missing pcsc-lite all show up
+// as CKR_GENERAL_ERROR. The hint distinguishes "not there" from "there but
+// unreadable", which is what a SELinux denial looks like.
+std::string bit4idInitHint(const std::string &libPath)
+{
+    if (libPath.find("bit4") == std::string::npos)
+        return {};
+
+    std::string dir = libPath;
+    std::string base;
+    const auto slash = dir.find_last_of("/\\");
+    if (slash != std::string::npos) {
+        base = dir.substr(slash + 1);
+        dir = dir.substr(0, slash);
+    } else {
+        base = dir;
+        dir = ".";
+    }
+
+    // The module looks for <module name>.conf and <module name>.rc next to
+    // itself: libbit4xpki.so.conf / libbit4xpki.so.rc on Linux,
+    // bit4xpki.dll.conf / bit4xpki.dll.rc on Windows.
+    std::string missing, unreadable;
+    for (const std::string &f : {base + ".conf", base + ".rc"}) {
+        const std::string full = dir + "/" + f;
+        const auto item = (missing.empty() && unreadable.empty())
+                              ? std::string()
+                              : std::string(", ");
+        if (!std::filesystem::exists(full)) {
+            missing += item + f;
+            continue;
+        }
+        std::ifstream in(full, std::ios::binary);
+        if (!in)
+            unreadable += item + f;
+    }
+
+    std::string hint = " (il modulo Bit4id deve avere il bundle completo nella "
+                       "stessa directory: *.conf e *.rc/*.lic)";
+    if (!missing.empty())
+        hint += ": assente " + missing;
+    if (!unreadable.empty())
+        hint += ": non leggibile " + unreadable;
+    if (missing.empty() && unreadable.empty())
+        hint += ": bundle completo, quindi controllare SELinux (getenforce, "
+                "sudo ausearch -m avc -ts recent) e pcscd (systemctl status pcscd)";
+    hint += "; verifica anche che pcsc-lite sia installato e che pcscd sia in "
+           "esecuzione (dnf install pcsc-lite pcsc-lite-libs)";
+    return hint;
 }
 
 // Renewed Bit4id tokens move the signing certificate/key from DS3 to DS4,
@@ -338,7 +394,8 @@ bool Pkcs11::loadLibrary(const std::string &libPath, std::string *error)
     tracePkcs11("Pkcs11::C_Initialize -> 0x%lx", static_cast<unsigned long>(rv));
     if (rv != CKR_OK && rv != CKR_CRYPTOKI_ALREADY_INITIALIZED) {
         if (error)
-            *error = std::string("C_Initialize failed: ") + rvName(rv);
+            *error = std::string("C_Initialize failed: ") + rvName(rv) +
+                     bit4idInitHint(libPath);
         if (m_fn->handle)
             closeLibrary(m_fn->handle);
         m_fn.reset();
@@ -582,7 +639,8 @@ std::vector<Pkcs11Slot> Pkcs11::enumerateSlots(const std::string &libPath,
     tracePkcs11("C_Initialize -> 0x%lx", static_cast<unsigned long>(rv));
     if (rv != CKR_OK && rv != CKR_CRYPTOKI_ALREADY_INITIALIZED) {
         if (error)
-            *error = "C_Initialize failed: " + std::string(rvName(rv));
+            *error = "C_Initialize failed: " + std::string(rvName(rv)) +
+                     bit4idInitHint(libPath);
         closeLibrary(t.handle);
         return out;
     }
