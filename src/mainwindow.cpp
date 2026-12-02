@@ -329,9 +329,12 @@ QWidget *MainWindow::buildPadesTab()
             });
     lv->addWidget(m_stampFont);
 
-    lv->addWidget(new QLabel(tr("Pagina (da 0):")));
+    lv->addWidget(new QLabel(tr("Pagina (1 = prima):")));
     m_page = new QSpinBox;
-    m_page->setRange(0, 999);
+    // bounded to the real page count as soon as a PDF is loaded (see
+    // loadFileInput); 1..1 keeps it sane before any document is opened
+    m_page->setRange(1, 1);
+    m_page->setValue(1);
     lv->addWidget(m_page);
 
     m_signPdf = new QPushButton(tr("Firma PDF"));
@@ -365,9 +368,14 @@ QWidget *MainWindow::buildPadesTab()
                 }
             });
     connect(m_preview, &fdo::PdfPreview::pageChanged, this,
-            [this](int) {});
-    connect(m_page, qOverload<int>(&QSpinBox::valueChanged), m_preview,
-            &fdo::PdfPreview::setPage);
+            [this](int page) {
+                // the preview clamps the page: keep the (1-based) spin box in sync
+                if (m_page->value() != page + 1)
+                    m_page->setValue(page + 1);
+            });
+    // the spin box is 1-based for the user, PdfPreview/PadesConfig are 0-based
+    connect(m_page, qOverload<int>(&QSpinBox::valueChanged), this,
+            [this](int page) { m_preview->setPage(page - 1); });
     connect(m_visibleText, &QLineEdit::textChanged, this,
             [this](const QString &text) {
                 m_preview->setStampInfo(
@@ -782,10 +790,19 @@ void MainWindow::loadFileInput(const QString &path)
         fi.absolutePath() + "/" + fi.completeBaseName() + "_signed.pdf");
     recordUsedDir(path);
     QString err;
-    if (m_preview->loadPdf(path, m_page->value(), &err))
-        m_pdfStatus->setText(tr("PDF caricato: %1 pagine").arg(m_preview->pageCount()));
-    else
+    if (m_preview->loadPdf(path, m_page->value() - 1, &err)) {
+        const int n = m_preview->pageCount();
+        // the page selector can never go past the real page count
+        m_page->setRange(1, n);
+        m_page->setValue(qBound(1, m_page->value(), n));
+        m_pdfStatus->setText(tr("PDF caricato: %1 pagine (firma sulla pagina %2)")
+                                 .arg(n)
+                                 .arg(m_page->value()));
+    } else {
+        m_page->setRange(1, 1);
+        m_page->setValue(1);
         m_pdfStatus->setText(tr("Errore anteprima: %1").arg(err));
+    }
 }
 
 void MainWindow::browsePdfInput()
@@ -872,6 +889,17 @@ void MainWindow::signPdf()
         return;
     }
 
+    // the spin box is 1-based for the user; PadesConfig is 0-based
+    const int page = m_page->value();
+    const int pageCount = m_preview ? m_preview->pageCount() : 0;
+    if (pageCount > 0 && (page < 1 || page > pageCount)) {
+        QMessageBox::warning(this, tr("Pagina non valida"),
+                             tr("La pagina %1 non esiste: il PDF ha %2 pagine.")
+                                 .arg(page)
+                                 .arg(pageCount));
+        return;
+    }
+
     const fdo::Pkcs11Slot slot = selectedSlot(m_p11Slot, m_p11Slots);
     if (!confirmSlotWarnings(slot))
         return;
@@ -890,7 +918,7 @@ void MainWindow::signPdf()
     p.pin = pin;
     p.pdfData = QByteArray(reinterpret_cast<const char *>(pdfBytes.data()),
                            static_cast<int>(pdfBytes.size()));
-    p.page = m_page->value();
+    p.page = page - 1;
     p.visible = m_visible->isChecked();
     p.visibleText = m_visibleText->text().toStdString();
     p.stampMaxFont = double(m_stampFont->value());

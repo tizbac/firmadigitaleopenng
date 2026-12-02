@@ -24,6 +24,7 @@ struct PdfDoc
     std::string trailerDict;
     std::string rootDict; // raw catalog dictionary <<...>>
     bool hasAcroForm = false;
+    int acroFormRef = 0; // object number of the existing /AcroForm dictionary
     std::string acroFormDict;
     std::vector<int> pages; // page object numbers, in document order
 };
@@ -138,8 +139,11 @@ bool findKey(const std::string &text, const std::string &key, std::size_t &valOf
     return false;
 }
 
-// parse "N G R" at off
-bool parseRef(const std::string &text, std::size_t off, int &refNum)
+// parse "N G R" at off. On success `end` (when non-null) receives the index
+// just after the "R", so callers that walk a list of references can continue
+// from there.
+bool parseRef(const std::string &text, std::size_t off, int &refNum,
+              std::size_t *end = nullptr)
 {
     std::size_t i = off;
     auto skipWs = [&]() {
@@ -167,10 +171,16 @@ bool parseRef(const std::string &text, std::size_t off, int &refNum)
     if (i >= text.size() || text[i] != 'R')
         return false;
     refNum = static_cast<int>(n);
+    if (end)
+        *end = i + 1;
     return true;
 }
 
-// parse "[N G R, N G R, ...]" at off (text[off] == '[')
+// parse a reference array "[N G R N G R ...]" at off (text[off] == '[').
+// PDF arrays are whitespace-delimited: the previous version skipped ahead to
+// the next comma/']' after each reference, so only the FIRST element was
+// collected -- that is why a multi-page PDF exposed only page 0 and every
+// other page selection failed with "pagina non valida".
 bool parseRefs(const std::string &text, std::size_t off, std::vector<int> &refs)
 {
     if (off >= text.size() || text[off] != '[')
@@ -184,12 +194,27 @@ bool parseRefs(const std::string &text, std::size_t off, std::vector<int> &refs)
         if (i < text.size() && text[i] == ']')
             break;
         int r = 0;
-        if (!parseRef(text, i, r))
+        std::size_t end = 0;
+        if (!parseRef(text, i, r, &end))
             return false;
         refs.push_back(r);
-        while (i < text.size() && text[i] != ',' && text[i] != ']')
-            ++i;
+        i = end;
     }
+    return true;
+}
+
+// parse a plain integer at off (skips leading whitespace)
+bool parseInt(const std::string &text, std::size_t off, long long &val)
+{
+    std::size_t i = off;
+    while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i])))
+        ++i;
+    std::size_t j = i;
+    while (j < text.size() && text[j] >= '0' && text[j] <= '9')
+        ++j;
+    if (j == i)
+        return false;
+    val = std::stoll(text.substr(i, j - i));
     return true;
 }
 
@@ -279,7 +304,8 @@ bool parseXref(const std::vector<unsigned char> &pdf, std::size_t xrefOff,
             const long long offset = std::stoll(s.substr(p, 10));
             const int gen = std::stoi(s.substr(p + 11, 5));
             const char kw = s[p + 17];
-            if (kw == 'n' && gen == 0 && offset > 0) {
+            (void)gen; // updated objects have gen > 0: the offset is still valid
+            if (kw == 'n' && offset > 0) {
                 const int num = static_cast<int>(start + i);
                 objs[num] = static_cast<std::size_t>(offset);
                 maxObj = std::max(maxObj, num);
@@ -326,6 +352,33 @@ bool loadDoc(const std::vector<unsigned char> &pdf, PdfDoc &doc, std::string &er
     doc.xrefOffset = xrefOff;
     if (!parseXref(pdf, xrefOff, doc.objOffset, doc.maxObj, doc.trailerDict, err))
         return false;
+
+    // Incremental updates (a PDF already signed, or one re-saved by another
+    // tool) put the new objects in a fresh xref table and link the previous
+    // ones through /Prev in the trailer. The page tree normally lives in an
+    // older table, so merge the chain: entries from the newer table win.
+    std::string trailer = doc.trailerDict;
+    for (int guard = 0; guard < 32; ++guard) {
+        std::size_t prevOff = 0;
+        if (!findKey(trailer, "/Prev", prevOff))
+            break;
+        long long prev = 0;
+        if (!parseInt(trailer, prevOff, prev) || prev <= 0 ||
+            static_cast<std::size_t>(prev) >= pdf.size())
+            break;
+        std::map<int, std::size_t> older;
+        int olderMax = 0;
+        std::string olderTrailer, chainErr;
+        if (!parseXref(pdf, static_cast<std::size_t>(prev), older, olderMax,
+                       olderTrailer, chainErr))
+            break;
+        for (const auto &e : older)
+            if (!doc.objOffset.count(e.first))
+                doc.objOffset[e.first] = e.second;
+        doc.maxObj = std::max(doc.maxObj, olderMax);
+        trailer = olderTrailer;
+    }
+
     std::size_t off = 0;
     if (!findKey(doc.trailerDict, "/Root", off) || !parseRef(doc.trailerDict, off,
                                                              doc.rootRef)) {
@@ -342,6 +395,7 @@ bool loadDoc(const std::vector<unsigned char> &pdf, PdfDoc &doc, std::string &er
         doc.hasAcroForm = true;
         int afRef = 0;
         if (parseRef(doc.rootDict, off, afRef)) {
+            doc.acroFormRef = afRef;
             auto a = doc.objOffset.find(afRef);
             if (a != doc.objOffset.end())
                 readObjBody(pdf, a->second, doc.acroFormDict);
@@ -474,13 +528,20 @@ PadesResult Pades::sign(const PadesConfig &cfg, const SignFunction &sign)
     }
     if (cfg.visible &&
         (cfg.onPage < 0 || cfg.onPage >= static_cast<int>(doc.pages.size()))) {
-        res.error = "pagina non valida per il timbro visibile";
+        res.error = "pagina non valida per il timbro visibile (il PDF ha " +
+                    std::to_string(doc.pages.size()) + " pagine)";
         return res;
     }
 
     const int sigObj = doc.maxObj + 1;
     const int fieldObj = doc.maxObj + 2;
-    const int acroObj = doc.maxObj + 3;
+    // If the document already has an AcroForm, the new field is added by
+    // re-emitting that SAME object in the incremental update: allocating a new
+    // AcroForm object would leave it unreferenced by the catalog, so the new
+    // signature field would be invisible to the reader (and to verify()).
+    const int acroObj = (doc.hasAcroForm && doc.acroFormRef > 0)
+                            ? doc.acroFormRef
+                            : doc.maxObj + 3;
     const bool newCat = !doc.hasAcroForm;
     const int catObj = doc.maxObj + 4;
     const int apObj = doc.maxObj + 5;
@@ -559,9 +620,11 @@ PadesResult Pades::sign(const PadesConfig &cfg, const SignFunction &sign)
                 for (int f : fields)
                     oldFields += (std::to_string(f) + " 0 R ");
         }
-        std::string acroDict = "<< /Fields [" +
-                               std::to_string(fieldObj) + " 0 R " + oldFields +
-                               "] /SigFlags 3 >>";
+        // The new field is appended at the END of /Fields: Pades::verify takes
+        // the last entry as the latest signature, so re-signing an already
+        // signed PDF must not hide the new signature behind the old ones.
+        std::string acroDict = "<< /Fields [" + oldFields +
+                               std::to_string(fieldObj) + " 0 R] /SigFlags 3 >>";
 
         // --- catalog (only when /AcroForm is added) ---
         std::string catDict;

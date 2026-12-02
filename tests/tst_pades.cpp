@@ -229,6 +229,77 @@ int main(int argc, char **argv)
         CHECK(vvr.ok, "verify visible (err: " + vvr.error + ")");
     }
 
+    // ---- 2b) multi-page PDF: stamp on the LAST page ----
+    std::printf("== 2b) visible signature on the last page of a multi-page PDF ==\n");
+    {
+        const std::vector<unsigned char> multi = readFile(dataDir + "/multipage.pdf");
+        CHECK(multi.size() > 100, "multipage.pdf loaded");
+        PadesConfig mcfg = cfg;
+        mcfg.pdfBytes = multi;
+        mcfg.visible = true;
+        mcfg.onPage = 4; // last page of the 5-page fixture
+        mcfg.boxX1 = 40;
+        mcfg.boxY1 = 40;
+        mcfg.boxX2 = 260;
+        mcfg.boxY2 = 100;
+        PadesResult mpr = Pades::sign(mcfg, signer);
+        CHECK(mpr.ok, "sign last page (err: " + mpr.error + ")");
+        if (mpr.ok) {
+            CHECK(writeFile("/tmp/fdo_test_multipage.pdf", mpr.pdfBytes),
+                  "wrote /tmp/fdo_test_multipage.pdf");
+            P7MResult mvr = Pades::verify(mpr.pdfBytes, anchors);
+            CHECK(mvr.ok, "verify multi-page signature (err: " + mvr.error + ")");
+        }
+        PadesConfig over = mcfg;
+        over.onPage = 99; // beyond the last page
+        PadesResult opr = Pades::sign(over, signer);
+        CHECK(!opr.ok, "page past the end rejected (err: " + opr.error + ")");
+        CHECK(opr.error.find("pagina non valida") != std::string::npos,
+            "error names the bad page: " + opr.error);
+    }
+
+    // ---- 2c) nested page tree (Kids of Kids) ----
+    std::printf("== 2c) visible signature on a nested page tree ==\n");
+    {
+        const std::vector<unsigned char> nested = readFile(dataDir + "/nestedpages.pdf");
+        CHECK(nested.size() > 100, "nestedpages.pdf loaded");
+        PadesConfig ncfg = cfg;
+        ncfg.pdfBytes = nested;
+        ncfg.visible = true;
+        ncfg.onPage = 2; // last page of the 3-page fixture
+        ncfg.boxX1 = 40;
+        ncfg.boxY1 = 40;
+        ncfg.boxX2 = 240;
+        ncfg.boxY2 = 90;
+        PadesResult npr = Pades::sign(ncfg, signer);
+        CHECK(npr.ok, "sign last page of a nested tree (err: " + npr.error + ")");
+        if (npr.ok)
+            CHECK(Pades::verify(npr.pdfBytes, anchors).ok,
+                  "verify nested-tree signature");
+    }
+
+    // ---- 2d) re-sign a PDF that already carries a signature (incremental
+    //          update: the page tree lives in the previous xref, via /Prev) ----
+    std::printf("== 2d) re-sign an already signed PDF ==\n");
+    {
+        if (vpr.ok) {
+            PadesConfig rcfg = cfg;
+            rcfg.pdfBytes = vpr.pdfBytes;
+            rcfg.visible = true;
+            rcfg.onPage = 1; // test.pdf has 2 pages
+            rcfg.fieldName = "Signature2";
+            rcfg.boxX1 = 60;
+            rcfg.boxY1 = 200;
+            rcfg.boxX2 = 260;
+            rcfg.boxY2 = 260;
+            PadesResult rpr = Pades::sign(rcfg, signer);
+            CHECK(rpr.ok, "re-sign signed PDF (err: " + rpr.error + ")");
+            if (rpr.ok)
+                CHECK(Pades::verify(rpr.pdfBytes, anchors).ok,
+                      "verify the re-signed PDF");
+        }
+    }
+
     // ---- 3) tampered content must fail ----
     std::printf("== 3) tampered content must fail ==\n");
     std::vector<unsigned char> tampered = pr.pdfBytes;
